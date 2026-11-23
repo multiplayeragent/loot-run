@@ -109,7 +109,8 @@
  *   - The party shares one XP pool (floor.xp): everyone is the same level.
  *   - Intents to the host: "hit" {m, d} when your swing reaches a monster, "pick" {i, x, z}
  *     to grab loot (the first to ask gets it, recorded in floor.awards with the item),
- *     "descend" on the open stairs, "again" for a new run.
+ *     "descend" {x, z} on the open stairs, "again" for a new run. The host checks each against
+ *     the sender's hero (up, close enough; a hit no bigger than its level and weapon can do).
  *   - Monsters hurt players with a "hurt" {to, d} event; the player takes it off its own hp.
  *     "arrow" and "slam" events are just for show (the host already decided the damage).
  *   - Your deepest floor, runs and kills are YOUR save (player.data, CONFIG.saveNs).
@@ -623,7 +624,7 @@ function adopt() {
 function startFloor(n, id, newRun) {
   const old = host.f, seed = ATTRACT ? 777 : (Math.random() * 1e9) | 0;
   host.f = { id, v: old?.v || 0, n, seed, phase: "play", endsAt: 0, xp: newRun ? 0 : old.xp, kills: newRun ? 0 : old.kills, cleared: false, awards: [] };
-  const d = dungeon(host.f); host.mobs = []; host.loot = [];
+  const d = dungeon(host.f); host.mobs = []; host.loot = []; host.hitAt.clear();
   const kinds = MOBS.map((m, t) => t).filter((t) => MOBS[t].floor <= n && !MOBS[t].boss);
   d.rooms.forEach((rm, k) => {
     if (k === 0 && !ATTRACT) return;
@@ -650,12 +651,13 @@ function spawnSpot(id) {
 }
 /** "hit": a hero's swing reached monster m for d damage. The host checks the reach and applies it. */
 function applyHit(msg, from) {
-  const m = host.mobs.find((x) => x.i === msg.m), h = team.find((x) => x.id === from);
-  if (!m || !h || Math.hypot(h.x - m.x, h.z - m.z) > CONFIG.reach + MOBS[m.t].size + 2.5) return;
+  const m = host.mobs.find((x) => x.i === msg.m), h = team.find((x) => x.id === from), f = host.f;
+  if (!m || !h || h.dn || f.phase !== "play" || Math.hypot(h.x - m.x, h.z - m.z) > CONFIG.reach + MOBS[m.t].size + 2.5) return;
   const key = from + ":" + m.i + ":" + (msg.s ? "s" : "w"), now = performance.now();
-  if (now - (host.hitAt.get(key) || 0) < 150) return;
+  if (now - (host.hitAt.get(key) ?? -1e9) < (msg.s ? CONFIG.spinEvery : CONFIG.swingEvery) * 600) return; // no faster than a swing (or a spin) can come round (with room for lag)
   host.hitAt.set(key, now);
-  m.hp -= Math.max(1, Math.min(500, +msg.d || 0));
+  const w = [0, Math.min(Number(h.w?.[1]) || 0, gearMax(0, f.n))]; // the best weapon this floor could have dropped
+  m.hp -= Math.max(1, Math.min(heroDmg(level(f.xp), w) * (msg.s ? 1.5 : 1), +msg.d || 0)); // never more than that hero's level and weapon can hit
   wakeRoom(m);
   const dx = m.x - h.x, dz = m.z - h.z, dd = Math.hypot(dx, dz) || 1;
   if (!MOBS[m.t].boss) moveBody(m, (dx / dd) * 0.35, (dz / dd) * 0.35, MOBS[m.t].size * 0.6);
@@ -670,17 +672,19 @@ function killMob(m) {
   else if (Math.random() < liveNum("dropChance")) dropLoot(m.x, m.z, 0);
   if (!host.mobs.length && f.phase === "play") f.cleared = true;
 }
+const gearPower = (k, n) => (k === 0 ? 2 + 2.2 * n : 8 + 7 * n);            // a common weapon's (k 0) or armor's (k 1) power on floor n
+const gearMax = (k, n) => Math.ceil(gearPower(k, n) * RARITY[4].mult * 1.15); // the most a legendary can roll
 /** Drop an item: a potion (sometimes), or a weapon or armor with a rarity rolled with a little more luck each floor. */
 function dropLoot(x, z, luck) {
   const n = host.f.n, k = Math.random() < 0.22 && !luck ? 2 : Math.random() < 0.55 ? 0 : 1; // luck: boss drops (and the preview) roll rarer things
   const weights = RARITY.map((R, i) => R.weight * (i ? 1 + 0.15 * (n - 1) + luck : 1)), total = weights.reduce((a, b) => a + b, 0);
   let roll = Math.random() * total, r = 0; while (roll >= weights[r] && r < 4) { roll -= weights[r]; r++; }
-  const p = k === 2 ? 0 : Math.round((k === 0 ? 2 + 2.2 * n : 8 + 7 * n) * RARITY[r].mult * (0.85 + Math.random() * 0.3));
+  const p = k === 2 ? 0 : Math.round(gearPower(k, n) * RARITY[r].mult * (0.85 + Math.random() * 0.3));
   host.loot.push({ i: host.nextId++, k, r: k === 2 ? 0 : r, p, x: +x.toFixed(2), z: +z.toFixed(2) }); host.dirtyL = true;
 }
 /** "pick": the first hero to ask for an item gets it. Players read theirs from floor.awards. */
 function applyPick(msg, from) {
-  const it = host.loot.find((l) => l.i === msg.i), h = team.find((x) => x.id === from), at = Number.isFinite(msg.x) ? msg : h;
+  const it = host.loot.find((l) => l.i === msg.i), h = team.find((x) => x.id === from), at = Number.isFinite(msg.x) && Number.isFinite(msg.z) ? msg : h;
   if (!it || !h || h.dn || Math.hypot(at.x - h.x, at.z - h.z) > 8 || Math.hypot(at.x - it.x, at.z - it.z) > 2.5) return;
   host.loot = host.loot.filter((l) => l !== it); host.dirtyL = true;
   const b = host.bots.get(from);
@@ -828,15 +832,18 @@ function hostTick(dt, now) {
   if (now - host.lastM > 100) { host.lastM = now; net.setShared("mobs", JSON.stringify(host.mobs.map((m) => [m.i, m.t, +m.x.toFixed(1), +m.z.toFixed(1), Math.ceil(m.hp), +m.a.toFixed(1), m.aw]))); }
   if (now - host.lastB > 100) { host.lastB = now; net.setShared("bots", JSON.stringify([...host.bots.values()].map((b) => ({ i: b.id, n: b.name, c: b.color, x: +b.x.toFixed(2), z: +b.z.toFixed(2), a: +b.a.toFixed(2), hp: Math.max(0, Math.round(b.hp)), mhp: b.mhp, dn: b.dn, rv: +(b.rv || 0).toFixed(2), sw: b.sw, wh: b.wh, w: b.w, ar: b.ar, fl: b.fl })))); }
 }
-const act = (type) => (isHost() ? (type === "descend" ? applyDescend() : applyAgain()) : net.send(type, {}));
-function applyDescend() { const f = host.f; if (f && f.phase === "play" && f.cleared) { Object.assign(f, { phase: "descend", endsAt: Date.now() + CONFIG.descendMs }); host.dirtyF = true; } }
+const act = (type) => (isHost() ? (type === "descend" ? applyDescend({}, net.sessionId) : applyAgain()) : net.send(type, { x: +me.x.toFixed(2), z: +me.z.toFixed(2) }));
+/** "descend" {x, z}: a hero who is up and standing on the open stairs takes the party down (x, z: where it says it is, close to where we see it). */
+function applyDescend(msg, from) {
+  const f = host.f, h = team.find((x) => x.id === from), s = stairsAt(), at = Number.isFinite(msg.x) && Number.isFinite(msg.z) ? msg : h;
+  if (f && f.phase === "play" && f.cleared && h && !h.dn && Math.hypot(at.x - h.x, at.z - h.z) < 8 && Math.hypot(at.x - s.x, at.z - s.z) < 2.5) { Object.assign(f, { phase: "descend", endsAt: Date.now() + CONFIG.descendMs }); host.dirtyF = true; } }
 function applyAgain() { const f = host.f; if (f && f.phase === "over") startFloor(1, f.id + 1, true); }
 
 // ── ME ──────────────────────────────────────────────────────────────────────────────
 const myName = (() => { try { return localStorage.getItem("mpa-name") || ""; } catch { return ""; } })() ||
   ["Brave", "Clever", "Sunny", "Swift", "Lucky", "Mighty"][Math.floor(Math.random() * 6)] + " " + ["Otter", "Fox", "Badger", "Owl", "Panda", "Llama"][Math.floor(Math.random() * 6)];
 const me = { id: "", name: myName, color: COLORS[0], x: 0, z: 0, a: 0, hp: CONFIG.hp, mhp: CONFIG.hp, dn: 0, rv: 0, sw: 0, wh: 0, w: [...START_GEAR.w], ar: [...START_GEAR.ar],
-  fl: -1, cd: 0, scd: 0, level: 1, picked: new Map(), applied: new Set(), lastSend: 0, sentGear: "", hurtAt: 0, descended: false, runId: -1, think: 0 };
+  fl: -1, cd: 0, scd: 0, level: 1, picked: new Map(), applied: new Set(), lastSend: 0, sentGear: "", hurtAt: 0, descended: -1e9, runId: -1, think: 0 };
 const input = { mx: 0, mz: 0, attack: false, spin: false };
 /** Everyone in the party: live players (where this screen draws them), the AI heroes, and me. Rebuilt every frame. */
 let team = [];
@@ -848,7 +855,7 @@ function enterFloor(f) {
   me.mhp = heroHp(level(f.xp), me.ar);
   me.hp = me.fl === -1 || newRun ? me.mhp : Math.min(me.mhp, Math.max(me.hp, 0) + me.mhp * 0.3);
   if (me.fl === -1) me.level = level(f.xp); // joining a party that is already level 5 is not a level-up
-  Object.assign(me, { x: s.x + (Math.random() - 0.5), z: s.z + (Math.random() - 0.5), dn: 0, rv: 0, fl: f.id, descended: false, runId: f.n === 1 ? f.id : me.runId });
+  Object.assign(me, { x: s.x + (Math.random() - 0.5), z: s.z + (Math.random() - 0.5), dn: 0, rv: 0, fl: f.id, descended: -1e9, runId: f.n === 1 ? f.id : me.runId });
   me.picked.clear();
   if (f.n > 1) banner(`Floor ${f.n}`, f.n % CONFIG.bossEvery === 0 ? "The Bone King guards the stairs" : "");
   if (f.n > save.best) { save.best = f.n; storeSave(); if (board) board.submit(f.n).catch(() => {}); }
@@ -901,7 +908,7 @@ function myTick(dt, f) {
       if (host.acting) applyPick({ i: it.i }, net.sessionId); else net.send("pick", { i: it.i, x: +me.x.toFixed(2), z: +me.z.toFixed(2) });
     }
     const s = stairsAt();
-    if (f.cleared && !me.descended && Math.hypot(me.x - s.x, me.z - s.z) < 1.2) { me.descended = true; act("descend"); }
+    if (f.cleared && performance.now() - me.descended > 1500 && Math.hypot(me.x - s.x, me.z - s.z) < 1.2) { me.descended = performance.now(); act("descend"); } // asks again if the host said no (it saw us somewhere else)
   }
   for (const [i, pid, k, r, p] of f.awards) {
     if (pid !== net.sessionId || me.applied.has(i)) continue;
@@ -1165,11 +1172,12 @@ function frame(now) {
   net.onState((st) => { S = st; });
   net.on("hit", (m, from) => { if (host.acting && m) applyHit(m, from); });
   net.on("pick", (m, from) => { if (host.acting && m) applyPick({ i: +m.i, x: +m.x, z: +m.z }, from); });
-  net.on("descend", () => { if (host.acting) applyDescend(); });
+  net.on("descend", (m, from) => { if (host.acting && m) applyDescend({ x: +m.x, z: +m.z }, from); });
   net.on("again", () => { if (host.acting) applyAgain(); });
-  net.on("hurt", (m) => { if (m && m.to === net.sessionId) hurtMe(m.d); });
-  net.on("arrow", (m) => { if (m && typeof m.x === "number") shootArrow(m.x, m.z, m.a, 0); });
-  net.on("slam", (m) => { if (m && typeof m.x === "number") startSlam(m.x, m.z, +m.r || 3); });
+  const fromHost = (from) => from === livePlayers()[0]; // only the host's monsters hurt you (another player can't)
+  net.on("hurt", (m, from) => { if (m && m.to === net.sessionId && fromHost(from)) hurtMe(m.d); });
+  net.on("arrow", (m, from) => { if (m && typeof m.x === "number" && fromHost(from)) shootArrow(m.x, m.z, m.a, 0); });
+  net.on("slam", (m, from) => { if (m && typeof m.x === "number" && fromHost(from)) startSlam(m.x, m.z, +m.r || 3); });
   net.onDisconnect(() => { netDown = true; });
   net.onReconnect(() => { netDown = false; });
   joinedAt = performance.now();
